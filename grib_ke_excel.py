@@ -1206,7 +1206,77 @@ PETA_DASAR = {
         "cadangan": "Peta abu-abu",
     },
 }
+PETA_DASAR["Google satelit + label"] = {
+    # Lewat Google Map Tiles API resmi (perlu API key). Lapisan diisi saat dipakai.
+    "lapisan": [], "jenis": "google",
+    "atribusi": "Google Maps", "maks_zoom": 20, "cadangan": "Citra satelit",
+}
 PETA_DASAR_BAWAAN = "Peta abu-abu"
+GOOGLE_TILE = "https://tile.googleapis.com"
+_SESI_GOOGLE = {}
+
+
+def sesi_google(kunci: str):
+    """Minta session token Map Tiles API untuk citra satelit berlabel (setara 'hybrid').
+    Token berlaku sekitar dua minggu, jadi disimpan dan dipakai ulang.
+    Mengembalikan (session, pesan_galat)."""
+    import json
+    import time
+    import urllib.error
+    import urllib.request
+
+    if not kunci:
+        return None, "API key belum diisi."
+    simpan = _SESI_GOOGLE.get(kunci)
+    if simpan and simpan["kedaluwarsa"] - time.time() > 3600:
+        return simpan["session"], None
+    isi = json.dumps({"mapType": "satellite", "language": "id-ID", "region": "ID",
+                      "layerTypes": ["layerRoadmap"], "overlay": False}).encode()
+    req = urllib.request.Request(f"{GOOGLE_TILE}/v1/createSession?key={kunci}", data=isi, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            pesan = json.loads(e.read()).get("error", {}).get("message", "")
+        except Exception:  # noqa: BLE001
+            pesan = ""
+        return None, f"Google menolak permintaan (HTTP {e.code}). {pesan}".strip()
+    except Exception as e:  # noqa: BLE001
+        return None, f"Tidak bisa menghubungi Google Map Tiles API ({e})."
+    try:
+        kedaluwarsa = float(d.get("expiry", time.time() + 86400))
+    except (TypeError, ValueError):
+        kedaluwarsa = time.time() + 86400
+    _SESI_GOOGLE[kunci] = {"session": d["session"], "kedaluwarsa": kedaluwarsa}
+    return d["session"], None
+
+
+def pola_tile_google(kunci, sesi):
+    return f"{GOOGLE_TILE}/v1/2dtiles/{{z}}/{{x}}/{{y}}?session={sesi}&key={kunci}"
+
+
+def atribusi_google(kunci, sesi, z, utara, selatan, timur, barat):
+    """Teks atribusi wajib: 'Google Maps' + hak cipta data dari viewport request."""
+    import json
+    import urllib.request
+
+    url = (f"{GOOGLE_TILE}/tile/v1/viewport?session={sesi}&key={kunci}&zoom={int(z)}"
+           f"&north={utara:.6f}&south={selatan:.6f}&east={timur:.6f}&west={barat:.6f}")
+    try:
+        with urllib.request.urlopen(url, timeout=8) as r:
+            hak = json.loads(r.read()).get("copyright", "")
+    except Exception:  # noqa: BLE001
+        hak = ""
+    return f"Google Maps | {hak}" if hak else "Google Maps"
+
+
+def _batas_kotak(lat0, lon0, lebar_km):
+    dlat = lebar_km / 2 / 111.32
+    dlon = lebar_km / 2 / (111.32 * max(np.cos(np.radians(lat0)), 0.01))
+    return (min(lat0 + dlat, 89.9), max(lat0 - dlat, -89.9),
+            (lon0 + dlon + 540) % 360 - 180, (lon0 - dlon + 540) % 360 - 180)
 
 
 def titik_tujuan(lat, lon, arah_deg, jarak_km):
@@ -1279,7 +1349,8 @@ def _rgba(hex_warna, alpha):
     return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{alpha:.2f})"
 
 
-def gambar_windrose_peta(tabel, lat0, lon0, lat_g, lon_g, radius_km, tujuan, peta_dasar, judul="", opasitas=0.6):
+def gambar_windrose_peta(tabel, lat0, lon0, lat_g, lon_g, radius_km, tujuan, peta_dasar, judul="", opasitas=0.6,
+                         kunci_google=None):
     """Windrose interaktif (Plotly) di atas peta, berpusat di koordinat input (lat0, lon0).
     (lat_g, lon_g) = grid data asal nilai, ditandai titik hitam. opasitas 0-1 untuk kelopak."""
     import plotly.graph_objects as go
@@ -1320,21 +1391,43 @@ def gambar_windrose_peta(tabel, lat0, lon0, lat_g, lon_g, radius_km, tujuan, pet
                                 marker=dict(size=12, color="#d62728"),
                                 hovertemplate=f"Koordinat input<br>{lat0:.4f}, {lon0:.4f}<extra></extra>"))
 
-    gaya = PETA_DASAR.get(peta_dasar, PETA_DASAR[PETA_DASAR_BAWAAN])
+    nama = peta_dasar if peta_dasar in PETA_DASAR else PETA_DASAR_BAWAAN
+    zoom = _zoom_untuk(lat0, radius_km * 2.8, 640, 512)
+    lapisan, atribusi = None, None
+    if PETA_DASAR[nama].get("jenis") == "google":
+        sesi, _ = sesi_google(kunci_google)
+        if sesi:
+            lapisan = [pola_tile_google(kunci_google, sesi)]
+            atribusi = atribusi_google(kunci_google, sesi, max(int(zoom), 0),
+                                       *_batas_kotak(lat0, lon0, radius_km * 2.8))
+        else:
+            nama = PETA_DASAR[nama]["cadangan"]
+    if lapisan is None:
+        lapisan, atribusi = PETA_DASAR[nama]["lapisan"], PETA_DASAR[nama]["atribusi"]
     peta = dict(style="white-bg", layers=[
         dict(below="traces", sourcetype="raster", source=[url],
-             sourceattribution=gaya["atribusi"] if k == 0 else None)
-        for k, url in enumerate(gaya["lapisan"])])
-    peta.update(center=dict(lat=lat0, lon=lon0), zoom=_zoom_untuk(lat0, radius_km * 2.8, 640, 512))
+             sourceattribution=atribusi if k == 0 else None)
+        for k, url in enumerate(lapisan)])
+    peta.update(center=dict(lat=lat0, lon=lon0), zoom=zoom)
     fig.update_layout(map=peta, height=640, margin=dict(t=50 if judul else 10, b=10, l=10, r=10),
                       title=judul, legend=dict(title="Kecepatan", bgcolor="rgba(255,255,255,0.85)",
                                                 font=dict(color="#222222"), x=0.01, y=0.99))
     return fig
 
 
-@functools.lru_cache(maxsize=1024)
 def _unduh_tile(url: str):
-    """Unduh satu tile (bytes), disimpan di memori supaya tidak diunduh berulang."""
+    """Unduh satu tile (bytes). Tile Google tidak disimpan di cache, sesuai kebijakan Map Tiles API."""
+    if url.startswith(GOOGLE_TILE):
+        return _unduh_tile_langsung(url)
+    return _unduh_tile_cache(url)
+
+
+@functools.lru_cache(maxsize=1024)
+def _unduh_tile_cache(url: str):
+    return _unduh_tile_langsung(url)
+
+
+def _unduh_tile_langsung(url: str):
     import urllib.request
     req = urllib.request.Request(url, headers={
         "User-Agent": "AnalisisTitikERA5/1.0 (aplikasi Streamlit pengolah data ERA5)",
@@ -1386,7 +1479,8 @@ def _susun_lapisan(pengambil, pola, z, daftar, tx, ty, latar):
     return kanvas
 
 
-def ambil_peta_dasar(lat0, lon0, lebar_km, peta_dasar=PETA_DASAR_BAWAAN, target_px=1000, pengambil=None):
+def ambil_peta_dasar(lat0, lon0, lebar_km, peta_dasar=PETA_DASAR_BAWAAN, target_px=1000, pengambil=None,
+                     kunci_google=None):
     """Susun peta dasar persegi berpusat di (lat0, lon0) selebar lebar_km.
     Kalau sumber yang dipilih gagal, otomatis mencoba sumber cadangannya.
     Mengembalikan (gambar PIL, fungsi lat/lon -> piksel, km per piksel, atribusi) atau None."""
@@ -1395,8 +1489,15 @@ def ambil_peta_dasar(lat0, lon0, lebar_km, peta_dasar=PETA_DASAR_BAWAAN, target_
     pengambil = pengambil or _tile
     nama = peta_dasar if peta_dasar in PETA_DASAR else PETA_DASAR_BAWAAN
     while nama:
-        gaya = PETA_DASAR[nama]
+        gaya = dict(PETA_DASAR[nama])
         z = int(np.clip(np.floor(_zoom_untuk(lat0, lebar_km, target_px, 256)), 2, gaya["maks_zoom"]))
+        if gaya.get("jenis") == "google":
+            sesi, _ = sesi_google(kunci_google)
+            if not sesi:
+                nama = gaya.get("cadangan")
+                continue
+            gaya["lapisan"] = [pola_tile_google(kunci_google, sesi)]
+            gaya["atribusi"] = atribusi_google(kunci_google, sesi, z, *_batas_kotak(lat0, lon0, lebar_km))
         skala = 256 * 2 ** z
 
         def ke_px(lat, lon, skala=skala):
@@ -1436,7 +1537,7 @@ def ambil_peta_dasar(lat0, lon0, lebar_km, peta_dasar=PETA_DASAR_BAWAAN, target_
 
 
 def png_windrose_peta(tabel, lat0, lon0, lat_g, lon_g, radius_km, tujuan, peta_dasar,
-                      judul, catatan, opasitas=0.6, pengambil=None) -> bytes:
+                      judul, catatan, opasitas=0.6, pengambil=None, kunci_google=None) -> bytes:
     """Versi gambar windrose di atas peta, berpusat di koordinat input (lat0, lon0),
     lengkap dengan arah utara, skala, dan atribusi peta."""
     plt = _gaya_mpl()
@@ -1446,7 +1547,7 @@ def png_windrose_peta(tabel, lat0, lon0, lat_g, lon_g, radius_km, tujuan, peta_d
 
     lon0 = (lon0 + 540) % 360 - 180
     lebar_km = radius_km * 2.8
-    peta = ambil_peta_dasar(lat0, lon0, lebar_km, peta_dasar, pengambil=pengambil)
+    peta = ambil_peta_dasar(lat0, lon0, lebar_km, peta_dasar, pengambil=pengambil, kunci_google=kunci_google)
     fig, ax = plt.subplots(figsize=(9, 9))
     if peta is not None:
         gambar, lokal, km_per_px, atribusi = peta
@@ -1524,6 +1625,72 @@ def png_windrose_peta(tabel, lat0, lon0, lat_g, lon_g, radius_km, tujuan, peta_d
     ax.annotate(catatan, xy=(0.5, 0), xycoords="axes fraction", xytext=(0, -8), textcoords="offset points",
                 fontsize=8, color="#555555", ha="center", va="top", linespacing=1.5)
     return _simpan_png(fig, plt)
+
+
+PILIHAN_BARIS = [10, 100, 1000, 10000, "Semua"]
+
+
+def tabel_pratinjau(st, data: pd.DataFrame, pid: int, teks_rentang: str, zona: str):
+    """Tabel data dalam rentang terpilih, dengan pilihan jumlah baris per halaman dan tombol halaman."""
+    total = len(data)
+    kunci_hal, kunci_per = f"hal_{pid}", f"per_{pid}"
+
+    c1, c2, c3 = st.columns([1, 1, 2])
+    per = c1.selectbox("Baris per halaman", PILIHAN_BARIS, index=1, key=kunci_per,
+                       format_func=lambda x: x if x == "Semua" else f"{x:,}".replace(",", "."))
+    n_hal = 1 if per == "Semua" else max(1, -(-total // per))
+
+    # Kembali ke halaman 1 setiap kali rentang atau jumlah baris per halaman berubah
+    tanda = (teks_rentang, total, per)
+    if st.session_state.get(f"tanda_{pid}") != tanda:
+        st.session_state[f"tanda_{pid}"] = tanda
+        st.session_state[kunci_hal] = 1
+    st.session_state[kunci_hal] = int(min(max(1, st.session_state.get(kunci_hal, 1)), n_hal))
+
+    def ke(halaman):
+        st.session_state[kunci_hal] = int(min(max(1, halaman), n_hal))
+
+    if per == "Semua":
+        awal, potong = 0, data
+        if total > 50000:
+            c3.caption(f"Menampilkan seluruh {total:,} baris. Browser bisa terasa lambat saat menggulir.".replace(",", "."))
+    else:
+        c2.number_input(f"Halaman (dari {n_hal:,})".replace(",", "."), min_value=1, max_value=n_hal, step=1,
+                        key=kunci_hal)
+        awal = (st.session_state[kunci_hal] - 1) * per
+        potong = data.iloc[awal:awal + per]
+
+    tampil = potong.reset_index()
+    kolom_waktu = f"Waktu ({zona})"
+    tampil = tampil.rename(columns={tampil.columns[0]: kolom_waktu})
+    tampil.index = pd.RangeIndex(awal + 1, awal + 1 + len(tampil), name="No.")
+    tinggi = {} if len(tampil) <= 10 else {"height": 460}
+    st.dataframe(tampil, width="stretch", **tinggi,
+                 column_config={kolom_waktu: st.column_config.DatetimeColumn(kolom_waktu, format="YYYY-MM-DD HH:mm")})
+
+    teks = (f"Baris {awal + 1:,} s.d. {awal + len(tampil):,} dari {total:,} data ({teks_rentang})."
+            .replace(",", "."))
+    if per == "Semua":
+        st.caption(teks)
+        return
+    hal = st.session_state[kunci_hal]
+    b1, b2, b3, b4, b5 = st.columns([1, 1, 3, 1, 1])
+    b1.button("« Awal", key=f"hal_awal_{pid}", on_click=ke, args=(1,), disabled=hal <= 1, width="stretch")
+    b2.button("‹ Sebelumnya", key=f"hal_mundur_{pid}", on_click=ke, args=(hal - 1,), disabled=hal <= 1,
+              width="stretch")
+    b3.caption(teks)
+    b4.button("Berikutnya ›", key=f"hal_maju_{pid}", on_click=ke, args=(hal + 1,), disabled=hal >= n_hal,
+              width="stretch")
+    b5.button("Akhir »", key=f"hal_akhir_{pid}", on_click=ke, args=(n_hal,), disabled=hal >= n_hal,
+              width="stretch")
+
+
+def kunci_google_dari_secrets(st):
+    """Ambil GOOGLE_MAPS_API_KEY dari Streamlit Secrets kalau ada."""
+    try:
+        return (st.secrets.get("GOOGLE_MAPS_API_KEY") or "").strip() or None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _slug(teks: str) -> str:
@@ -1982,10 +2149,10 @@ def main():
 
     nama_file = f"era5_{hasil.lat_input:.3f}_{hasil.lon_input:.3f}.xlsx".replace("-", "m")
 
-    # ---------------- Rentang data untuk grafik
+    # ---------------- Rentang data untuk grafik dan tabel
     pid = st.session_state.get("proses_id", 0)
     idx_semua = hasil.data.index
-    st.subheader("Grafik")
+    st.subheader("Rentang data")
     with st.container(border=True):
         cara = st.radio("Pilih rentang data berdasarkan", ["Bulan", "Tanggal"], horizontal=True, key=f"cara_{pid}")
         c1, c2 = st.columns(2)
@@ -2013,11 +2180,13 @@ def main():
         mask_rentang = saring_rentang(idx_semua, mulai, akhir)
         data = hasil.data[mask_rentang]
         st.caption(f"{len(data):,} data dalam rentang {teks_rentang}. ".replace(",", ".")
-                   + "Rentang ini dipakai untuk grafik deret waktu dan windrose; file Excel tetap berisi seluruh data.")
+                   + "Rentang ini dipakai untuk grafik, windrose, dan tabel pratinjau; file Excel tetap berisi "
+                     "seluruh data.")
 
     if data.empty:
         st.info("Tidak ada data pada rentang ini.")
     else:
+        st.subheader("Grafik")
         png_deret_c = st.cache_data(show_spinner=False)(png_deret)
         png_windrose_c = st.cache_data(show_spinner=False)(png_windrose)
         png_windrose_peta_c = st.cache_data(show_spinner=False, max_entries=20)(png_windrose_peta)
@@ -2131,15 +2300,37 @@ def main():
                     g = grid_untuk(hasil, a["kec"])
                     c2, c3, c4 = st.columns([2, 2, 2])
                     peta_dasar = c2.radio("Peta dasar", list(PETA_DASAR), key=f"basemap_{pid}",
-                                          help="Peta abu-abu paling netral sehingga warna kelopak mudah dibaca.")
+                                          help="Peta abu-abu paling netral sehingga warna kelopak mudah dibaca. "
+                                               "Google satelit memakai Google Map Tiles API dan perlu API key.")
                     radius = c3.slider("Panjang kelopak terpanjang (km)", 2, 200, 30, key=f"radius_{pid}",
                                        help="Hanya skala gambar. Panjang kelopak sebanding dengan persentase "
                                             "kejadian, bukan jarak tempuh angin.")
                     opasitas = c4.slider("Kepekatan kelopak (%)", 10, 100, 55, step=5, key=f"opasitas_{pid}",
                                          help="Kecilkan supaya peta di bawahnya lebih terlihat.") / 100
+                    kunci_google = None
+                    if PETA_DASAR[peta_dasar].get("jenis") == "google":
+                        kunci_google = kunci_google_dari_secrets(st)
+                        if not kunci_google:
+                            kunci_google = st.text_input(
+                                "API key Google Maps Platform", type="password", key=f"gkey_{pid}",
+                                help="Aktifkan Map Tiles API di Google Cloud Console. Kunci hanya dipakai selama "
+                                     "sesi ini dan tidak disimpan. Supaya tidak perlu diketik ulang, simpan di "
+                                     "Secrets Streamlit Cloud sebagai GOOGLE_MAPS_API_KEY.").strip() or None
+                        if kunci_google:
+                            _, galat = sesi_google(kunci_google)
+                            if galat:
+                                st.warning(f"Citra Google tidak bisa dimuat: {galat} Sementara dipakai citra satelit Esri.")
+                            else:
+                                st.caption("Citra dan label dari Google Maps. API key ikut terkirim ke browser untuk "
+                                           "memuat peta interaktif, jadi batasi key itu hanya untuk Map Tiles API "
+                                           "dan pasang kuota harian di Google Cloud Console.")
+                        else:
+                            st.info("Isi API key Google Maps Platform untuk memakai citra Google. "
+                                    "Sementara dipakai citra satelit Esri.")
                     st.plotly_chart(
                         gambar_windrose_peta(tabel, hasil.lat_input, hasil.lon_input, g.lat_grid, g.lon_grid,
-                                             radius, tujuan, peta_dasar, opasitas=opasitas),
+                                             radius, tujuan, peta_dasar, opasitas=opasitas,
+                                             kunci_google=kunci_google),
                         width="stretch")
                     st.caption(
                         ("Kelopak menunjuk ke arah angin bertiup. " if tujuan
@@ -2154,7 +2345,13 @@ def main():
                                   else "Kelopak menunjukkan arah datang angin. ")
                                + ringkas)
                     def png_peta(tabel=tabel, g=g, radius=radius, tujuan=tujuan, peta_dasar=peta_dasar,
-                                 judul=f"Windrose {a['nama']} ({istilah})\n{keterangan}", catatan=catatan, opasitas=opasitas):
+                                 judul=f"Windrose {a['nama']} ({istilah})\n{keterangan}", catatan=catatan,
+                                 opasitas=opasitas, kunci_google=kunci_google):
+                        if kunci_google:
+                            # Gambar berisi citra Google tidak disimpan di cache aplikasi
+                            return png_windrose_peta(tabel, hasil.lat_input, hasil.lon_input, g.lat_grid,
+                                                     g.lon_grid, radius, tujuan, peta_dasar, judul, catatan,
+                                                     opasitas, kunci_google=kunci_google)
                         return png_windrose_peta_c(tabel, hasil.lat_input, hasil.lon_input, g.lat_grid,
                                                    g.lon_grid, radius, tujuan, peta_dasar, judul, catatan, opasitas)
                     st.download_button("Unduh windrose di peta (PNG)", png_peta, key=f"dl_wrp_{pid}",
@@ -2164,7 +2361,10 @@ def main():
                                        mime="image/png")
 
     st.subheader("Pratinjau data")
-    st.dataframe(hasil.data.head(500), width="stretch")
+    if data.empty:
+        st.info("Tidak ada data pada rentang ini.")
+    else:
+        tabel_pratinjau(st, data, pid, teks_rentang, hasil.zona.split(" ")[0])
 
     st.download_button("Unduh Excel", st.session_state["xlsx"], file_name=nama_file,
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
