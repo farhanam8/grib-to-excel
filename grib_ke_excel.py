@@ -103,6 +103,7 @@ KONVERSI = {
     "pp1d": ("Periode puncak gelombang", "s", None, "tanpa konversi", "biasa"),
     "mwd":  ("Arah gelombang rata-rata", "°", None, "derajat dari utara, arah datang", "arah"),
     "cape": ("CAPE", "J/kg", None, "tanpa konversi", "biasa"),
+    "cbh":  ("Tinggi dasar awan", "m", None, "tanpa konversi", "biasa"),
     "blh":  ("Tinggi lapisan batas atmosfer", "m", None, "tanpa konversi", "biasa"),
     "i10fg": ("Hembusan angin maksimum 10 m", "m/s", None, "tanpa konversi", "biasa"),
     "fg10": ("Hembusan angin maksimum 10 m", "m/s", None, "tanpa konversi", "biasa"),
@@ -377,7 +378,8 @@ def baca_titik_grib(path, nama_tampil, lat, lon, lewati_kosong=True, kabar=None)
         hilang = float(_ambil(ec, h, "missingValue", 9999))
         if (md5, var) not in pilihan:
             idx, catatan = g["idx0"], ""
-            if lewati_kosong and ada_bitmap:
+            # cbh kosong berarti tidak ada awan saat itu, bukan grid tanpa data
+            if lewati_kosong and ada_bitmap and var != "cbh":
                 isi = ec.codes_get_values(h) != hilang
                 if isi.any() and not isi[idx]:
                     idx = int(np.argmin(np.where(isi, g["d"], np.inf)))
@@ -595,7 +597,7 @@ def baca_titik_nc(path, nama_tampil, lat, lon, lewati_kosong=True, kabar=None):
 
             # Pilih grid: grid terdekat, atau grid berisi terdekat kalau lewati_kosong
             j, i, catatan = int(j0), int(i0), ""
-            if lewati_kosong:
+            if lewati_kosong and nama != "cbh":   # cbh kosong = tidak ada awan
                 irisan = da.isel({x: 0 for x in lain}).transpose(nlat, nlon).values
                 isi = np.isfinite(irisan)
                 if isi.any() and not isi[j0, i0]:
@@ -2020,6 +2022,128 @@ def buat_excel(h: Hasil, sertakan_mentah=False) -> bytes:
 
 
 # --------------------------------------------------------------------------
+# Excel untuk AERMET
+# --------------------------------------------------------------------------
+# Tabel per jam untuk fitur impor Excel di AERMET View (diubah jadi SAMSON).
+# (judul kolom, kolom di Hasil.data, pengali, desimal, variabel CDS)
+KOLOM_AERMET = [
+    ("Tutupan Awan (Tenth)", "Tutupan awan total (%)", 0.1, 1, "Total cloud cover"),
+    ("Temperatur (°C)", "Suhu udara 2 m (°C)", 1, 1, "2m temperature"),
+    ("Humidity (%)", "Kelembapan relatif 2 m (%)", 1, 1, "2m temperature + 2m dewpoint temperature"),
+    ("Tekanan (mb)", "Tekanan permukaan (hPa)", 1, 1, "Surface pressure"),
+    ("Arah Angin (deg)", "Arah angin 10 m (°)", 1, 1, "10m u dan v component of wind"),
+    ("Kecepatan Angin (m/s)", "Kecepatan angin 10 m (m/s)", 1, 1, "10m u dan v component of wind"),
+    ("Ceiling Height (m)", "Tinggi dasar awan (m)", 1, 1, "Cloud base height"),
+    ("Precipitation (mm)", "Curah hujan total (mm)", 1, 2, "Total precipitation"),
+    ("Radiasi Matahari (Wh/m²)", "Radiasi matahari ke permukaan (W/m²)", 1, 1,
+     "Surface solar radiation downwards"),
+]
+CEILING_TAK_TERBATAS = 77777      # kode SAMSON: tidak ada awan pembatas
+
+
+def tabel_aermet(data: pd.DataFrame, jam_1_24=False, isi_tanpa_awan=True):
+    """Susun data per jam menjadi tabel AERMET, lengkap dari jam pertama sampai jam
+    terakhir setiap hari. Jam tanpa data dibiarkan kosong.
+
+    Mengembalikan (tabel, variabel_CDS_yang_tidak_ada, {judul_kolom: jumlah_jam_kosong})."""
+    if data.empty:
+        raise ValueError("Tidak ada data untuk dibuat menjadi tabel AERMET.")
+    data = data.sort_index()
+    selang = data.index.to_series().diff().median()
+    if len(data) > 1 and selang != pd.Timedelta(hours=1):
+        raise ValueError("AERMET butuh data per jam, sedangkan data ini bukan per jam. "
+                         "Unduh ulang dari CDS dengan semua jam (00:00 s.d. 23:00).")
+    if (data.index != data.index.floor("h")).any():
+        raise ValueError("AERMET butuh data tepat per jam, ada waktu yang tidak bulat.")
+
+    waktu = pd.date_range(data.index[0].normalize(),
+                          data.index[-1].normalize() + pd.Timedelta(hours=23), freq="h")
+    d = data.reindex(waktu)
+    tabel = pd.DataFrame({
+        "Tahun": waktu.year, "Bulan": waktu.month, "Hari": waktu.day,
+        "Jam": waktu.hour + (1 if jam_1_24 else 0),
+    }, index=waktu)
+    tidak_ada, kosong = [], {}
+    for judul, asal, pengali, desimal, cds in KOLOM_AERMET:
+        if asal in d.columns:
+            nilai = (d[asal].astype(float) * pengali).round(desimal)
+        else:
+            nilai = pd.Series(np.nan, index=waktu)
+            if cds not in tidak_ada:
+                tidak_ada.append(cds)
+        if asal == "Tinggi dasar awan (m)" and asal in d.columns and isi_tanpa_awan:
+            # ERA5 mengosongkan cbh saat tidak ada awan. Hanya diisi pada jam yang punya
+            # data cuaca lain, di bulan yang memang memuat data cbh.
+            bulan = waktu.to_period("M")
+            tanpa_awan = (nilai.isna() & d.drop(columns=asal).notna().any(axis=1)
+                          & bulan.isin(bulan[nilai.notna()]))
+            nilai[tanpa_awan] = CEILING_TAK_TERBATAS
+        tabel[judul] = nilai
+        if asal in d.columns and nilai.isna().any():
+            kosong[judul] = int(nilai.isna().sum())
+    return tabel, tidak_ada, kosong
+
+
+def buat_excel_aermet(tabel: pd.DataFrame) -> bytes:
+    """Satu sheet polos (judul di baris 1, data mulai baris 2) supaya mudah diimpor."""
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Font
+
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet("AERMET")
+    for k, lebar in enumerate([8, 8, 8, 8, 22, 17, 14, 15, 17, 23, 20, 19, 26]):
+        ws.column_dimensions[chr(ord("A") + k)].width = lebar
+
+    def sel(nilai, tebal=False):
+        c = WriteOnlyCell(ws, value=nilai)
+        c.font = Font(name="Century Gothic", size=10, bold=tebal)
+        return c
+
+    ws.append([sel(j, True) for j in tabel.columns])
+    for baris in tabel.itertuples(index=False, name=None):
+        ws.append([sel(None if v != v else v) for v in baris])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def bagian_aermet(st, hasil: Hasil, data: pd.DataFrame, pid: int, teks_rentang: str):
+    st.subheader("Excel untuk AERMET")
+    with st.container(border=True):
+        if data.empty:
+            st.info("Tidak ada data pada rentang ini.")
+            return
+        c1, c2 = st.columns(2)
+        jam_1_24 = c1.radio("Penomoran jam", ["0 s.d. 23", "1 s.d. 24"], horizontal=True,
+                            key=f"aermet_jam_{pid}") == "1 s.d. 24"
+        isi = c2.checkbox(f"Isi {CEILING_TAK_TERBATAS} saat tidak ada awan", value=True, key=f"aermet_cbh_{pid}",
+                          help="Kode SAMSON untuk langit tanpa awan pembatas (unlimited). Kalau dimatikan, "
+                               "Ceiling Height dibiarkan kosong.")
+        try:
+            tabel, tidak_ada, kosong = tabel_aermet(data, jam_1_24, isi)
+        except ValueError as e:
+            st.info(str(e))
+            return
+        if hasil.zona == "UTC":
+            st.warning("Zona waktu masih UTC. AERMET memakai waktu lokal standar, jadi pilih WIB, WITA, "
+                       "atau WIT di panel kiri lalu tekan Proses lagi.")
+        if tidak_ada:
+            st.warning("Kolom berikut akan kosong karena variabelnya tidak ada di file: "
+                       + "; ".join(tidak_ada) + ". Tambahkan variabel itu saat mengunduh dari CDS, "
+                       "lalu unggah bersama file lainnya.")
+        if kosong:
+            st.caption("Jam yang kosong: " + ", ".join(f"{k} {v}" for k, v in kosong.items()) + ".")
+        st.dataframe(tabel.head(24), hide_index=True, width="stretch")
+        st.caption(f"Pratinjau 24 jam pertama. File berisi {len(tabel):,} baris".replace(",", ".")
+                   + f" untuk rentang {teks_rentang}, lengkap per hari.")
+        nama = f"aermet_{hasil.lat_input:.3f}_{hasil.lon_input:.3f}".replace("-", "m")
+        st.download_button("Unduh Excel AERMET", lambda: buat_excel_aermet(tabel), key=f"dl_aermet_{pid}",
+                           file_name=f"{nama}_{_slug(teks_rentang)}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+# --------------------------------------------------------------------------
 # Antarmuka Streamlit
 # --------------------------------------------------------------------------
 def main():
@@ -2180,8 +2304,8 @@ def main():
         mask_rentang = saring_rentang(idx_semua, mulai, akhir)
         data = hasil.data[mask_rentang]
         st.caption(f"{len(data):,} data dalam rentang {teks_rentang}. ".replace(",", ".")
-                   + "Rentang ini dipakai untuk grafik, windrose, dan tabel pratinjau; file Excel tetap berisi "
-                     "seluruh data.")
+                   + "Rentang ini dipakai untuk grafik, windrose, dan tabel pratinjau; Excel AERMET ikut rentang ini, "
+                     "sedangkan Excel analisis tetap berisi seluruh data.")
 
     if data.empty:
         st.info("Tidak ada data pada rentang ini.")
@@ -2366,6 +2490,9 @@ def main():
     else:
         tabel_pratinjau(st, data, pid, teks_rentang, hasil.zona.split(" ")[0])
 
+    bagian_aermet(st, hasil, data, pid, teks_rentang)
+
+    st.subheader("Excel analisis (seluruh data)")
     st.download_button("Unduh Excel", st.session_state["xlsx"], file_name=nama_file,
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                        type="primary")
